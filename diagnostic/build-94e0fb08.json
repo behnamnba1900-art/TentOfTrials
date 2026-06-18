@@ -1,0 +1,24 @@
+{
+  "generated_at": "2026-06-18T14:51:57.143611+00:00",
+  "commit": "94e0fb08",
+  "diagnostic_logd": "diagnostic/build-94e0fb08.logd",
+  "diagnostic_logd_error": null,
+  "message_blocker": null,
+  "chunked": false,
+  "chunk_size_bytes": null,
+  "password": "5241e0735ba57500374d",
+  "decrypt_command": "encryptly unpack diagnostic/build-94e0fb08.logd <outdir> --password 5241e0735ba57500374d",
+  "total_modules": 1,
+  "passed": 0,
+  "failed": 1,
+  "modules": [
+    {
+      "name": "v2-market-stream",
+      "status": "FAIL",
+      "elapsed_seconds": 0,
+      "artifact": null,
+      "output": "Command not found: [Errno 2] No such file or directory: 'ruby'"
+    }
+  ],
+  "pr_note": "Include the encrypted diagnostic logd artifact(s): diagnostic/build-94e0fb08.logd. The encrypted .logd is the required diagnostic content for PR review; this JSON file is metadata. Maintainers may ask you to remove these diagnostic artifacts before merging."
+}
