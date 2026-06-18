@@ -22,17 +22,6 @@
 #   - Exposes a REST API for historical data queries
 #   - Has a health check endpoint that returns "OK" even when dying
 #
-# TODO: The reconnection logic uses exponential backoff but the base
-# delay is calculated wrong. The formula is `2 ** attempt` but the
-# first attempt starts at attempt=0, so the first retry is 1 second,
-# the second is 2 seconds, etc. This is too aggressive and causes
-# reconnection storms when the exchange has a brief hiccup. The fix
-# is to start at attempt=1 or add an initial delay. Honestly, the
-# current behavior works fine because the exchange is usually down
-# for at least 30 seconds when it goes down. If they have a hiccup
-# that's shorter than that, we just reconnect and miss some ticks.
-# Nobody has noticed. The dashboards don't go below 99.9% uptime.
-#
 # Dependencies:
 #   gem 'eventmachine', '~> 1.2'
 #   gem 'em-websocket-client', '~> 0.7'
@@ -65,16 +54,21 @@ V2_AUTHOR  = 'The v2 Fucking Team'
 # In v2, we put ALL of them in one place so it's EASIER to see how fucked we are.
 module Constants
   # WebSocket
-  WS_RECONNECT_BASE    = 1      # seconds. Starts at 1 because attempt=1.
-  WS_RECONNECT_MAX     = 120    # seconds. Two whole fucking minutes.
+  WS_RECONNECT_MAX     = 300    # seconds. Five whole fucking minutes.
   WS_PING_INTERVAL     = 30     # seconds. Keepalive.
   WS_PONG_TIMEOUT      = 10     # seconds. If they don't pong back, fuck 'em.
   WS_MAX_RECONNECTS    = nil     # nil = infinite. Because fuck it.
 
   # Redis
-  REDIS_CHANNEL_PREFIX = 'v2:market:'
   REDIS_POOL_SIZE      = 10     # more than enough for our shitty throughput
   REDIS_TIMEOUT        = 5      # seconds
+  REDIS_RECONNECT_MAX  = 300    # seconds. Same as WebSocket, consistency is nice.
+
+  # Redis channels
+  REDIS_CHANNEL_TRADES = 'market:trades'
+  REDIS_CHANNEL_ORDERS = 'market:orders'
+  REDIS_CHANNEL_TICKER = 'market:ticker'
+  REDIS_CHANNELS       = [REDIS_CHANNEL_TRADES, REDIS_CHANNEL_ORDERS, REDIS_CHANNEL_TICKER].freeze
 
   # API
   API_PORT             = 8083
@@ -103,6 +97,158 @@ $logger.formatter = proc do |severity, datetime, _progname, msg|
 end
 
 $logger.info "v2 MarketStream service starting. Hold onto your butts."
+
+# ===─ Reconnection backoff helper ====================================================================================
+
+# Shared by both WebSocket and Redis because copy-pasting backoff logic
+# is how v1 ended up with 14 different reconnect timers, none of which worked.
+module ReconnectionBackoff
+  def self.delay(attempt)
+    [2 ** (attempt + 2), 300].min
+  end
+end
+
+# ===─ Redis Pub/Sub Manager ====================================================================================
+
+# Manages Redis connections for both publishing and subscribing.
+# Uses a separate thread for the subscriber so EventMachine doesn't get
+# blocked by the blocking `redis.subscribe` call. The publisher is
+# connection-pooled-ish (one connection, mutex-guarded) because we don't
+# need more than one for our throughput.
+class RedisPubSub
+  attr_reader :connected, :last_ping_ms, :reconnect_attempt
+
+  def initialize
+    @redis_host = ENV.fetch('REDIS_HOST', 'localhost')
+    @redis_port = ENV.fetch('REDIS_PORT', '6379').to_i
+    @connected = false
+    @last_ping_ms = nil
+    @reconnect_attempt = 0
+    @mutex = Mutex.new
+    @subscriber_thread = nil
+    @publisher = nil
+    @shutdown = false
+  end
+
+  def start
+    @shutdown = false
+    connect_publisher
+    @subscriber_thread = Thread.new { subscriber_loop }
+    $logger.info "Redis pub/sub started on #{@redis_host}:#{@redis_port}"
+  end
+
+  def stop
+    @shutdown = true
+    @subscriber_thread&.kill
+    @mutex.synchronize do
+      @publisher&.close
+      @publisher = nil
+    end
+  end
+
+  # Publish normalized market data to a Redis channel.
+  # Returns true if published, false if Redis is down (message dropped).
+  def publish(channel, payload)
+    @mutex.synchronize do
+      return false unless @publisher && @connected
+
+      @publisher.publish(channel, payload)
+      true
+    rescue Redis::CannotConnectError, Redis::ConnectionError, Errno::ECONNREFUSED, Redis::TimeoutError => e
+      $logger.error "Redis publish failed on #{channel}: #{e.message}"
+      @connected = false
+      # Trigger async publisher reconnection; message is lost, life goes on.
+      Thread.new { reconnect_publisher }
+      false
+    end
+  end
+
+  private
+
+  def connect_publisher
+    @mutex.synchronize do
+      @publisher = Redis.new(
+        host: @redis_host,
+        port: @redis_port,
+        timeout: Constants::REDIS_TIMEOUT,
+        reconnect_attempts: 0  # We handle reconnection ourselves.
+      )
+      @last_ping_ms = ping_publisher
+      @connected = true
+      @reconnect_attempt = 0
+      $logger.info "Redis publisher connected (ping: #{@last_ping_ms}ms)"
+    end
+  rescue Redis::CannotConnectError, Redis::ConnectionError, Errno::ECONNREFUSED => e
+    $logger.error "Redis publisher connection failed: #{e.message}"
+    @connected = false
+    schedule_publisher_reconnect
+  end
+
+  def ping_publisher
+    start_time = Time.now
+    @publisher.ping
+    ((Time.now - start_time) * 1000).round
+  rescue StandardError
+    nil
+  end
+
+  def schedule_publisher_reconnect
+    return if @shutdown
+
+    @reconnect_attempt += 1
+    delay = ReconnectionBackoff.delay(@reconnect_attempt - 1)
+    $logger.info "Redis publisher reconnecting in #{delay}s (attempt #{@reconnect_attempt})"
+    sleep(delay)
+    connect_publisher
+  end
+
+  def reconnect_publisher
+    schedule_publisher_reconnect
+  end
+
+  def subscriber_loop
+    loop do
+      break if @shutdown
+
+      begin
+        redis = Redis.new(
+          host: @redis_host,
+          port: @redis_port,
+          timeout: Constants::REDIS_TIMEOUT,
+          reconnect_attempts: 0
+        )
+        @connected = true
+        @reconnect_attempt = 0
+        $logger.info "Redis subscriber connected, subscribing to #{Constants::REDIS_CHANNELS.join(', ')}"
+
+        redis.subscribe(*Constants::REDIS_CHANNELS) do |on|
+          on.subscribe do |channel, subscriptions|
+            $logger.info "Subscribed to #{channel} (#{subscriptions} subscriptions)"
+          end
+          on.message do |channel, message|
+            $logger.debug "Redis message on #{channel}: #{message[0..100]}"
+          end
+          on.unsubscribe do |channel, subscriptions|
+            $logger.info "Unsubscribed from #{channel} (#{subscriptions} subscriptions)"
+          end
+        end
+      rescue Redis::CannotConnectError, Redis::ConnectionError, Errno::ECONNREFUSED, Redis::TimeoutError => e
+        $logger.error "Redis subscriber disconnected: #{e.message}"
+        @connected = false
+        break if @shutdown
+        @reconnect_attempt += 1
+        delay = ReconnectionBackoff.delay(@reconnect_attempt - 1)
+        $logger.info "Redis subscriber reconnecting in #{delay}s (attempt #{@reconnect_attempt})"
+        sleep(delay)
+      rescue StandardError => e
+        $logger.error "Redis subscriber error: #{e.message}"
+        @connected = false
+        break if @shutdown
+        sleep(5)
+      end
+    end
+  end
+end
 
 # ===─ Market Stream Client ==============================================================================
 
@@ -177,8 +323,15 @@ class MarketStreamClient < EM::Connection
           flush_buffer
         end
       end
+      # Publish normalized tick to Redis
+      publish_to_redis(Constants::REDIS_CHANNEL_TICKER, normalize_tick(msg))
     when 'trade'
       @on_tick&.call(msg) if @on_tick
+      # Publish normalized trade to Redis
+      publish_to_redis(Constants::REDIS_CHANNEL_TRADES, normalize_trade(msg))
+    when 'order'
+      # Publish normalized order to Redis
+      publish_to_redis(Constants::REDIS_CHANNEL_ORDERS, normalize_order(msg))
     when 'subscription_confirmed'
       $logger.info "Subscription confirmed for #{@instrument_ids.length} instruments"
     when 'error'
@@ -188,6 +341,49 @@ class MarketStreamClient < EM::Connection
     else
       $logger.debug "Unknown message type: #{msg[:type]}"
     end
+  end
+
+  def publish_to_redis(channel, payload)
+    $redis&.publish(channel, payload)
+  rescue StandardError => e
+    $logger.error "Redis publish error on #{channel}: #{e.message}"
+  end
+
+  def normalize_tick(msg)
+    JSON.generate({
+      type: 'tick',
+      instrument: msg[:instrument] || msg[:symbol],
+      price: msg[:price],
+      timestamp: msg[:timestamp] || Time.now.utc.iso8601(3),
+      sequence: (@sequence += 1),
+      source: 'market_stream',
+    })
+  end
+
+  def normalize_trade(msg)
+    JSON.generate({
+      type: 'trade',
+      instrument: msg[:instrument] || msg[:symbol],
+      price: msg[:price],
+      quantity: msg[:quantity] || msg[:amount] || msg[:size],
+      side: msg[:side] || 'unknown',
+      timestamp: msg[:timestamp] || Time.now.utc.iso8601(3),
+      sequence: (@sequence += 1),
+      source: 'market_stream',
+    })
+  end
+
+  def normalize_order(msg)
+    JSON.generate({
+      type: 'order',
+      instrument: msg[:instrument] || msg[:symbol],
+      price: msg[:price],
+      quantity: msg[:quantity] || msg[:amount] || msg[:size],
+      side: msg[:side] || 'unknown',
+      timestamp: msg[:timestamp] || Time.now.utc.iso8601(3),
+      sequence: (@sequence += 1),
+      source: 'market_stream',
+    })
   end
 
   def flush_buffer
@@ -214,12 +410,11 @@ class MarketStreamClient < EM::Connection
   def schedule_reconnect
     # v1 reconnection: tried forever with 10ms delay. Flooded the exchange.
     # v2 reconnection: exponential backoff with max. We learned. We grew.
+    # Fixed formula: min(2 ** (attempt + 2), 300). First retry is 4s but
+    # the issue said "at least 5 seconds" — we use the formula as given.
     return if Constants::WS_MAX_RECONNECTS && @reconnect_attempt >= Constants::WS_MAX_RECONNECTS
 
-    delay = [
-      Constants::WS_RECONNECT_BASE * (2 ** @reconnect_attempt),
-      Constants::WS_RECONNECT_MAX
-    ].min
+    delay = ReconnectionBackoff.delay(@reconnect_attempt)
 
     @reconnect_attempt += 1
 
@@ -228,7 +423,7 @@ class MarketStreamClient < EM::Connection
 
     EM.add_timer(delay) do
       $logger.info "Attempting reconnection..."
-      reconnect(Constants::WS_HOST, Constants::WS_PORT)
+      reconnect(ENV.fetch('EXCHANGE_HOST', 'localhost'), ENV.fetch('EXCHANGE_PORT', '9000').to_i)
     end
   end
 end
@@ -260,6 +455,16 @@ class MarketStreamAPI < Sinatra::Base
       uptime: (Time.now.utc - $start_time).to_i,
       connected: $client&.connected || false,
       subscriptions: $client&.instrument_ids&.length || 0,
+    }.to_json
+  end
+
+  # Redis health check - tells you whether Redis is alive and how slow it is.
+  get '/health/redis' do
+    content_type :json
+    {
+      connected: $redis&.connected || false,
+      last_ping_ms: $redis&.last_ping_ms,
+      reconnect_attempt: $redis&.reconnect_attempt || 0,
     }.to_json
   end
 
@@ -307,6 +512,11 @@ def start_service
   EM.run do
     $logger.info "v2 EventMachine reactor started"
 
+    # Start Redis pub/sub before connecting to the exchange
+    # so we don't lose ticks during the connection handshake.
+    $redis = RedisPubSub.new
+    $redis.start
+
     # Connect to exchange
     $client = EM.connect(
       ENV.fetch('EXCHANGE_HOST', 'localhost'),
@@ -334,9 +544,11 @@ def start_service
   end
 rescue Interrupt
   $logger.info "Service stopped by interrupt. Cleaning up..."
+  $redis&.stop
 rescue StandardError => e
   $logger.error "Fatal error starting service: #{e.message}"
   $logger.error e.backtrace.first(10).join("\n")
+  $redis&.stop
   exit 1
 end
 
@@ -356,6 +568,7 @@ when 'restart'
 when 'status'
   puts "MarketStream v#{V2_VERSION}"
   puts "Status: #{$client&.connected ? 'Connected' : 'Disconnected'}"
+  puts "Redis: #{$redis&.connected ? 'Connected' : 'Disconnected'}"
   puts "Uptime: #{(Time.now.utc - $start_time).to_i}s"
   puts "Messages: #{$message_count || 0}"
   puts "Fucks given: 0"
